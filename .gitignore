@@ -15,12 +15,15 @@
 
 # agentic
 .agents
-_bmad
+/_bmad/*
+!/_bmad/custom/
 
 .oc04-hmac-key
 
 # OC-04 pilot labeling packets (RAW transcript text — local only)
 oc04-gold/packets/
 
-# OC-04 production packets (RAW transcript text — local only)
+# OC-04 production packets (RAW transcript text — local only). The label,
+# vote, report and digest files already tracked here are intentionally
+# committed and hold no transcript text; anything new stays ignored.
 oc04-gold/packets_prod/
