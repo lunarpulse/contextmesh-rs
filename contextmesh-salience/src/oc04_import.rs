@@ -224,8 +224,9 @@ fn truncate_payload(
         window_start -= 1;
     }
     let cut = text[window_start..lo]
-        .rfind(char::is_whitespace)
-        .map(|i| window_start + i + 1)
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| window_start + i + c.len_utf8())
         .unwrap_or(lo);
     let truncated = format!("{}{TRUNC_MARKER}", &text[..cut]);
     if let Some(obj) = payload.as_object_mut() {
@@ -317,6 +318,20 @@ mod tests {
         for e in &events {
             contextmesh::selection::SourceEvent::from_signed(e).expect("verified source");
         }
+    }
+
+    #[test]
+    fn truncation_after_multibyte_whitespace_keeps_char_boundary() {
+        // Every candidate break point is a three-byte U+3000 space.
+        let text = "\u{3000}".repeat(contextmesh::model::MAX_CANONICAL_PAYLOAD_BYTES / 2);
+        let events = import_session(
+            &identity(),
+            "sess-wide-space",
+            &test_key(),
+            &[msg((1, 1), "user", &text)],
+        )
+        .expect("oversize text truncates");
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

@@ -362,10 +362,11 @@ pub async fn compute_attribution(
 ///
 /// Re-verifies the ledger first (R08 ordering), rebuilds the deterministic
 /// tier from (ledger, events, config), and compares bytes. For reports
-/// computed without a judge (unavailable / no-nominations tiers) the
-/// transcript must be empty and no judge is ever queried. For computed
-/// reports the recorded transcript replays verbatim through the same
-/// deterministic schedule — verification never re-queries a judge.
+/// computed without a judge (empty `m3`) the transcript must be empty. For
+/// judged reports — computed, or cut short by a refusal or call cap — the
+/// transcript holds the answers the judge gave, in call order, and replays
+/// through the same deterministic schedule — verification never re-queries a
+/// judge.
 ///
 /// # Errors
 /// Returns the ledger-verification error first, then
@@ -394,18 +395,21 @@ pub async fn verify_report(
         .and_then(serde_json::Value::as_str)
         .ok_or(Error::Malformed)?;
 
-    // Non-computed reports (judge: None) carry no transcript to replay:
-    // rebuild with no judge, requiring the committed adapter tier to be the
-    // fail-closed section. A transcript supplied here would silently change
-    // nothing, so it is rejected outright.
-    let value_adapter_tier = object
-        .get("adapter_tier")
-        .ok_or(Error::Malformed)?
+    // A judged section records one M3 entry per shortlisted event; the
+    // fail-closed judge: None section and no_nominations record none. The
+    // latter two carry no transcript: rebuild with no judge and reject a
+    // supplied transcript, which would silently change nothing.
+    let tier = object.get("adapter_tier").ok_or(Error::Malformed)?;
+    let computed = tier
         .get("status")
         .and_then(serde_json::Value::as_str)
         .ok_or(Error::Malformed)?
-        .to_owned();
-    let expected = if value_adapter_tier != "computed" {
+        == "computed";
+    let m3 = tier
+        .get("m3")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(Error::Malformed)?;
+    let expected = if !computed && m3.is_empty() {
         if !transcript.is_empty() {
             return Err(Error::Malformed);
         }
@@ -417,29 +421,68 @@ pub async fn verify_report(
         // from the recording. Provenance is bound to the transcript: each
         // entry is a full M3DeltaV1 carrying judge/version/config-hash,
         // so replaying with mismatched provenance breaks byte equality.
-        let first = transcript.first().ok_or(Error::Malformed)?;
+        // A judge that refused every call leaves no entries, so provenance
+        // then comes from the committed records.
+        if computed && transcript.is_empty() {
+            return Err(Error::Malformed);
+        }
+        let (judge, version, config_hash) = match transcript.first() {
+            Some(first) => (
+                first.judge().to_owned(),
+                first.judge_version().to_owned(),
+                first.judge_config_hash().clone(),
+            ),
+            None => {
+                let first = m3.first().ok_or(Error::Malformed)?;
+                let text = |key: &str| {
+                    first
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or(Error::Malformed)
+                };
+                (
+                    text("judge")?.to_owned(),
+                    text("judge_version")?.to_owned(),
+                    crate::types::Blake3HashText::parse(text("judge_config_hash")?)?,
+                )
+            }
+        };
         // All transcript entries must share one judge provenance: divergence
         // is rejected before replay instead of silently changing bytes
         // (Quality re-review W1).
         if transcript.iter().any(|entry| {
-            entry.judge() != first.judge()
-                || entry.judge_version() != first.judge_version()
-                || entry.judge_config_hash() != first.judge_config_hash()
+            entry.judge() != judge
+                || entry.judge_version() != version
+                || *entry.judge_config_hash() != config_hash
         }) {
             return Err(Error::Malformed);
         }
         let identity = crate::types::MechanismRecordV1::new(
-            first.judge().to_owned(),
-            first.judge_version().to_owned(),
-            first.judge_config_hash().clone(),
+            judge,
+            version,
+            config_hash,
             &OutcomeLimits::default(),
         )?;
+        let refused = m3
+            .iter()
+            .filter(|record| {
+                record.get("delta_kind").and_then(serde_json::Value::as_str) == Some("unavailable")
+            })
+            .filter_map(|record| record.get("event").and_then(serde_json::Value::as_str))
+            .collect();
         let replay = ReplayJudge {
             transcript,
             position: core::cell::Cell::new(0),
             identity_record: identity,
+            refused,
         };
-        compute_attribution(ledger, events, config, Some(&replay)).await?
+        let report = compute_attribution(ledger, events, config, Some(&replay)).await?;
+        // Every recorded answer must be used: a leftover contradicts the
+        // committed refusals or call schedule.
+        if replay.position.get() != transcript.len() {
+            return Err(Error::Malformed);
+        }
+        report
     };
     let expected_bytes = expected.canonical_bytes()?;
     let committed_canonical = parse_report_bytes(bytes)?;
@@ -462,6 +505,9 @@ struct ReplayJudge<'a> {
     transcript: &'a [M3DeltaV1],
     position: core::cell::Cell<usize>,
     identity_record: crate::types::MechanismRecordV1,
+    /// Events the committed report records as unanswered by M3. Their
+    /// ablations consume no transcript entry, so later answers stay aligned.
+    refused: Vec<&'a str>,
 }
 
 impl OutcomeJudge for ReplayJudge<'_> {
@@ -472,7 +518,10 @@ impl OutcomeJudge for ReplayJudge<'_> {
         // provenance consistency is checked up front in verify_report.
         self.identity_record.clone()
     }
-    fn ablate(&self, _req: AblationRequestV1<'_>) -> Result<AblationDeltaV1, JudgeUnavailable> {
+    fn ablate(&self, req: AblationRequestV1<'_>) -> Result<AblationDeltaV1, JudgeUnavailable> {
+        if self.refused.contains(&req.event().to_string().as_str()) {
+            return Err(JudgeUnavailable);
+        }
         let index = self.position.get();
         match self.transcript.get(index) {
             Some(delta) => {

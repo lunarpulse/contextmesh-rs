@@ -68,8 +68,8 @@ fn report_json(report_id: &str, shares: &[(&str, u128)]) -> String {
         m4.join(",")
     );
     format!(
-        "{{\"adapter_tier\":\"{}\",\"config_hash\":\"ocattrcfg1_x\",\"ledger_id\":\"ocout1_a\",\"prereg_reference\":\"be20d8fc\",\"report_id\":\"{report_id}\",\"task_fingerprint\":\"t\",\"input_snapshot_fingerprint\":\"i\",\"deterministic_tier\":\"d\",\"terminal_status\":\"terminal\",\"version\":1}}",
-        tier.replace('\\', "\\\\").replace('"', "\\\"")
+        "{{\"adapter_tier\":{},\"config_hash\":\"ocattrcfg1_x\",\"ledger_id\":\"ocout1_a\",\"prereg_reference\":\"be20d8fc\",\"report_id\":\"{report_id}\",\"task_fingerprint\":\"t\",\"input_snapshot_fingerprint\":\"i\",\"deterministic_tier\":\"d\",\"terminal_status\":\"terminal\",\"version\":1}}",
+        tier
     )
 }
 
@@ -267,6 +267,7 @@ fn chain_inputs<'a>(
     ExecutionChainInputs {
         context: &r.context,
         store: &r.store,
+        reranked_ids: &r.ids,
         b3_candidates: &r.ids,
         b3_policy: &r.policy,
         b3_limits: &r.limits,

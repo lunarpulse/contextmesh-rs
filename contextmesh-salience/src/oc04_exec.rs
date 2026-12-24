@@ -2,7 +2,8 @@
 //! §8 public API).
 //!
 //! [`bind_execution`] drives the normative B3→B8 chain over the influence
-//! record's reranked pre-closure set and issues the signed
+//! record's reranked pre-closure set (B3 may add critical events from the
+//! wider candidate pool; the rest of the pool is listed as omissions) and issues the signed
 //! `SignedExecutionV1` envelope ONLY after B7 convergence AND B8 pass —
 //! the deliverable post-B7 handoff is RETURNED, never discarded (§8: the
 //! envelope records only its hash). [`verify_execution`] replays the whole
@@ -39,7 +40,7 @@ use contextmesh::closure::{ClosureLimits, CriticalPolicy, close_selection};
 use contextmesh::crypto::SigningIdentity;
 use contextmesh::delta::{RecipientState, compute_delta};
 use contextmesh::eval::simulate;
-use contextmesh::handoff::Handoff;
+use contextmesh::handoff::{Handoff, MAX_OMISSIONS, OmissionReason};
 use contextmesh::model::{ContextId, EventId};
 use contextmesh::repair::{RepairBounds, RepairHistory, TaskOutcome, run_repair};
 use contextmesh::selection::SelectionBudget;
@@ -240,10 +241,9 @@ fn count(len: usize) -> Result<u64, OutcomeError> {
 // ---------------------------------------------------------------------------
 
 /// Every input the B3–B8 chain needs that is NOT derivable from the
-/// influence record (spec §8). The reranked pre-closure set and the U04
-/// orphan counter are NOT inputs: both derive from the influence record
-/// (§7.3 — B3 binds over the influence's own reranked set; §7.5 — a
-/// caller-supplied set would be a bypass of that binding).
+/// influence record (spec §8). The U04 orphan counter is NOT an input: it
+/// derives from the influence record. `reranked_ids` does not replace the
+/// influence: §7.5 requires the two to agree.
 pub struct ExecutionChainInputs<'a, F, D, Fut>
 where
     F: Fn() -> D,
@@ -254,7 +254,10 @@ where
     pub context: &'a ContextId,
     /// The concrete live store (no `dyn EventStore` exists — 4B pin).
     pub store: &'a Store,
-    /// B3 candidate pool.
+    /// The actual union/rerank result: the pre-closure set B3 closes over.
+    pub reranked_ids: &'a [EventId],
+    /// B3 candidate pool, a superset of `reranked_ids`. Critical events in it
+    /// join the closure; events left outside the closure become omissions.
     pub b3_candidates: &'a [EventId],
     /// B3 critical/risk kind policy (no wire serializer — `kinds()` join
     /// IS the canonical policy bytes, §6).
@@ -295,8 +298,113 @@ struct ChainPrefix {
     final_handoff: Handoff,
 }
 
+fn sorted_ids(ids: &[EventId]) -> Vec<EventId> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// §7.4: deterministic refusal, never silent truncation.
+fn check_budget(
+    events: usize,
+    bytes: usize,
+    budget: &SelectionBudget,
+) -> Result<(), HandoffError4E> {
+    if count(events)? > count(budget.max_selected_events)?
+        || count(bytes)? > count(budget.max_exported_bytes)?
+    {
+        return Err(HandoffError4E::Budget);
+    }
+    Ok(())
+}
+
+/// B3→B5 outcome shared by bind and verify.
+struct Delivery {
+    closed_ids: Vec<EventId>,
+    delta_wire: Vec<u8>,
+    delta_count: u64,
+    handoff: Handoff,
+}
+
 /// Drives B3 close_selection → B4 compute_delta → B5 from_delta +
-/// verify_valid → B6 two-marker uncertainty → B7 run_repair.
+/// verify_valid, then lists every pool event outside the closure as omitted.
+async fn deliver<'a, F, D, Fut>(
+    pre_closure: &[EventId],
+    chain: &ExecutionChainInputs<'a, F, D, Fut>,
+) -> Result<Delivery, HandoffError4E>
+where
+    F: Fn() -> D,
+    D: FnMut(&Handoff) -> Fut,
+    Fut: Future<Output = TaskOutcome>,
+{
+    let pool = sorted_ids(chain.b3_candidates);
+    if pre_closure.iter().any(|id| pool.binary_search(id).is_err()) {
+        return Err(HandoffError4E::Malformed);
+    }
+
+    // B3: close over the reranked set; critical pool events join it.
+    let closed = close_selection(
+        chain.store,
+        *chain.context,
+        pre_closure,
+        &pool,
+        chain.b3_policy,
+        chain.b3_limits,
+    )
+    .await
+    .map_err(|_| HandoffError4E::Malformed)?;
+    let closed_ids: Vec<EventId> = closed
+        .references()
+        .iter()
+        .map(|reference| reference.event())
+        .collect();
+    // `close_selection` bounds the parent walk only; critical additions must
+    // answer to the same B3 limits.
+    if closed_ids.len() > chain.b3_limits.max_events
+        || closed.total_bytes() > chain.b3_limits.max_exported_bytes
+    {
+        return Err(HandoffError4E::Malformed);
+    }
+    check_budget(closed_ids.len(), closed.total_bytes(), chain.budget)?;
+
+    // B4: delta over the closure.
+    let delta = compute_delta(chain.store, &closed, chain.recipient)
+        .await
+        .map_err(|_| HandoffError4E::Malformed)?;
+    check_budget(delta.events().len(), delta.total_bytes(), chain.budget)?;
+    let delta_count = count(delta.events().len())?;
+    let delta_wire = delta.to_wire().map_err(|_| HandoffError4E::Malformed)?;
+
+    // B5: stale-state handoff verification (§7.5 — state change rejects).
+    let mut handoff = Handoff::from_delta(delta).map_err(|_| HandoffError4E::Malformed)?;
+    handoff
+        .verify_valid(chain.store, chain.recipient.head())
+        .await
+        .map_err(|_| HandoffError4E::Stale)?;
+
+    let omitted: Vec<EventId> = pool
+        .into_iter()
+        .filter(|id| closed_ids.binary_search(id).is_err())
+        .collect();
+    if omitted.len() > MAX_OMISSIONS {
+        return Err(HandoffError4E::Budget);
+    }
+    for event in omitted {
+        handoff = handoff
+            .with_omission(event, OmissionReason::NotSelected)
+            .map_err(|_| HandoffError4E::Malformed)?;
+    }
+
+    Ok(Delivery {
+        closed_ids,
+        delta_wire,
+        delta_count,
+        handoff,
+    })
+}
+
+/// Drives [`deliver`] (B3→B5) → B6 two-marker uncertainty → B7 run_repair.
 async fn drive_chain<'a, F, D, Fut>(
     influence: &SelectionInfluenceV1,
     config: &Oc04ConfigV1,
@@ -311,29 +419,19 @@ where
 
     // §7.3: B3 binds over THE INFLUENCE'S OWN reranked pre-closure set —
     // the entry EventId texts parsed back into EventIds (Malformed on any
-    // non-canonical id text), canonically sorted; close_selection re-
-    // deduplicates. There is NO caller-supplied pre_closure field. Instead,
-    // §7.5/X02 independently compares this set with the caller's actual
-    // union/rerank candidate surface (`chain.b3_candidates`) before B3, so
-    // a self-consistent forged influence cannot redefine the bound set.
-    let mut pre_closure: Vec<EventId> = influence
-        .entries()
-        .iter()
-        .map(|entry| entry.event_id_text().parse::<EventId>())
-        .collect::<Result<_, _>>()
-        .map_err(|_| HandoffError4E::Malformed)?;
-    pre_closure.sort();
-    pre_closure.dedup();
-
-    // §7.5/X02: the influence set must equal the caller's ACTUAL
-    // union/rerank candidate set. Assembly makes an influence internally
-    // self-consistent, but does not prove provenance; this independent
-    // comparison closes the self-consistent-forgery gap. Compare as sets
-    // because B3's candidate surface is order-insensitive.
-    let mut actual_candidates = chain.b3_candidates.to_vec();
-    actual_candidates.sort();
-    actual_candidates.dedup();
-    if pre_closure != actual_candidates {
+    // non-canonical id text), canonically sorted. §7.5/X02 independently
+    // compares this set with the caller's actual union/rerank result
+    // (`chain.reranked_ids`) before B3, so a self-consistent forged
+    // influence cannot redefine the bound set.
+    let pre_closure = sorted_ids(
+        &influence
+            .entries()
+            .iter()
+            .map(|entry| entry.event_id_text().parse::<EventId>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| HandoffError4E::Malformed)?,
+    );
+    if pre_closure != sorted_ids(chain.reranked_ids) {
         return Err(HandoffError4E::Malformed);
     }
 
@@ -352,43 +450,12 @@ where
         .try_into()
         .map_err(|_| HandoffError4E::Malformed)?;
 
-    // B3: close over the reranked pre-closure set.
-    let closed = close_selection(
-        chain.store,
-        *chain.context,
-        &pre_closure,
-        chain.b3_candidates,
-        chain.b3_policy,
-        chain.b3_limits,
-    )
-    .await
-    .map_err(|_| HandoffError4E::Malformed)?;
-
-    // §7.4 budget: deterministic refusal, never silent truncation.
-    if count(closed.selected().len())? > count(chain.budget.max_selected_events)?
-        || count(closed.total_bytes())? > count(chain.budget.max_exported_bytes)?
-    {
-        return Err(HandoffError4E::Budget);
-    }
-
-    // B4: delta over the closed selection.
-    let delta = compute_delta(chain.store, &closed, chain.recipient)
-        .await
-        .map_err(|_| HandoffError4E::Malformed)?;
-    if count(delta.events().len())? > count(chain.budget.max_selected_events)?
-        || count(delta.total_bytes())? > count(chain.budget.max_exported_bytes)?
-    {
-        return Err(HandoffError4E::Budget);
-    }
-    let delta_count = count(delta.events().len())?;
-    let delta_wire = delta.to_wire().map_err(|_| HandoffError4E::Malformed)?;
-
-    // B5: stale-state handoff verification (§7.5 — state change rejects).
-    let handoff = Handoff::from_delta(delta).map_err(|_| HandoffError4E::Malformed)?;
-    handoff
-        .verify_valid(chain.store, chain.recipient.head())
-        .await
-        .map_err(|_| HandoffError4E::Stale)?;
+    let Delivery {
+        closed_ids,
+        delta_wire,
+        delta_count,
+        handoff,
+    } = deliver(&pre_closure, chain).await?;
 
     // B6: normative exact-two-marker rule (§7.3), added in this order —
     // `with_uncertainty`'s own sort+dedup canonicalizes the exposure.
@@ -419,7 +486,7 @@ where
     .map_err(|_| HandoffError4E::Malformed)?;
 
     Ok(ChainPrefix {
-        closed_ids: closed.selected().to_vec(),
+        closed_ids,
         delta_wire,
         delta_count,
         handoff: marked,
@@ -457,39 +524,13 @@ where
     // alternatives (each choice is cheap; a tampered or foreign hash
     // matches neither and fails closed, and the final body comparison
     // additionally rejects a wrong recording outright).
-    let closed = close_selection(
-        chain.store,
-        *chain.context,
-        pre_closure,
-        chain.b3_candidates,
-        chain.b3_policy,
-        chain.b3_limits,
-    )
-    .await
-    .map_err(|_| HandoffError4E::Malformed)?;
+    let Delivery {
+        closed_ids,
+        delta_wire,
+        delta_count,
+        handoff,
+    } = deliver(pre_closure, chain).await?;
 
-    if count(closed.selected().len())? > count(chain.budget.max_selected_events)?
-        || count(closed.total_bytes())? > count(chain.budget.max_exported_bytes)?
-    {
-        return Err(HandoffError4E::Budget);
-    }
-
-    let delta = compute_delta(chain.store, &closed, chain.recipient)
-        .await
-        .map_err(|_| HandoffError4E::Malformed)?;
-    if count(delta.events().len())? > count(chain.budget.max_selected_events)?
-        || count(delta.total_bytes())? > count(chain.budget.max_exported_bytes)?
-    {
-        return Err(HandoffError4E::Budget);
-    }
-    let delta_count = count(delta.events().len())?;
-    let delta_wire = delta.to_wire().map_err(|_| HandoffError4E::Malformed)?;
-
-    let handoff = Handoff::from_delta(delta).map_err(|_| HandoffError4E::Malformed)?;
-    handoff
-        .verify_valid(chain.store, chain.recipient.head())
-        .await
-        .map_err(|_| HandoffError4E::Stale)?;
     // Marker oracle (§7.3): the recorded b6_warnings_hash pins the
     // exposure set EXACTLY. The prior-arm bit is binary; the orphan
     // count is recovered by trying the count candidates the recorded
@@ -546,7 +587,7 @@ where
     .map_err(|_| malformed())?;
 
     Ok(ChainPrefix {
-        closed_ids: closed.selected().to_vec(),
+        closed_ids,
         delta_wire,
         delta_count,
         handoff: marked,
@@ -666,6 +707,13 @@ where
     if !prefix.converged {
         return Err(HandoffError4E::Malformed);
     }
+    // A repair follow-up may re-include omissions; the budget still binds.
+    let delivered = prefix.final_handoff.delta();
+    check_budget(
+        delivered.events().len(),
+        delivered.total_bytes(),
+        chain.budget,
+    )?;
 
     // B8: simulate over the critical projection with required passing
     // expectations (§7.3).
@@ -715,17 +763,10 @@ where
     let mut scratch =
         RepairHistory::open(chain.scratch_history_path).map_err(|_| HandoffError4E::Malformed)?;
 
-    // Derive the replay's pre-closure from THE RECORDED ENVELOPE'S OWN
-    // influence id — no, the influence is not an input here (§8 takes
-    // only env/chain/config), so the pre-closure comes from the recorded
-    // body itself: `pre_closure_count` pins its length and
-    // `pre_closure_ids_hash` binds the caller's candidate EventIds to
-    // the recorded set — the candidate pool IS the §7.3 reranked set in
-    // this API shape, so the replay re-derives it canonically and the
-    // hash comparison below rejects any divergence from the record.
-    let mut pre_closure: Vec<EventId> = chain.b3_candidates.to_vec();
-    pre_closure.sort();
-    pre_closure.dedup();
+    // The influence is not an input here (§8), so the pre-closure comes from
+    // the caller's union/rerank result; the recorded `pre_closure_count` and
+    // `pre_closure_ids_hash` reject any divergence in the comparison below.
+    let pre_closure = sorted_ids(chain.reranked_ids);
 
     // Replay writes B7 records only to the guarded scratch history passed
     // explicitly below. The caller's production history is never moved,
@@ -736,6 +777,13 @@ where
     if !prefix.converged {
         return Err(HandoffError4E::Malformed);
     }
+    // A repair follow-up may re-include omissions; the budget still binds.
+    let delivered = prefix.final_handoff.delta();
+    check_budget(
+        delivered.events().len(),
+        delivered.total_bytes(),
+        chain.budget,
+    )?;
     let result = simulate(&prefix.final_handoff, chain.critical_ids);
     if !result.completed || !result.hidden.is_empty() {
         return Err(HandoffError4E::Malformed);

@@ -922,13 +922,10 @@ impl ReportContribution {
         if terminal_status != "terminal" && terminal_status != "unterminated" {
             return Err(OutcomeError::Malformed);
         }
-        let tier_text = object
+        let tier_object = object
             .get("adapter_tier")
-            .and_then(serde_json::Value::as_str)
+            .and_then(serde_json::Value::as_object)
             .ok_or(OutcomeError::Malformed)?;
-        let tier: serde_json::Value =
-            serde_json::from_str(tier_text).map_err(|_| OutcomeError::Malformed)?;
-        let tier_object = tier.as_object().ok_or(OutcomeError::Malformed)?;
         let section_status = tier_object
             .get("status")
             .and_then(serde_json::Value::as_str)

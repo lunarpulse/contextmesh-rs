@@ -218,6 +218,7 @@ fn chain_inputs<'a>(
     ExecutionChainInputs {
         context: &r.context,
         store: &r.store,
+        reranked_ids: &r.ids,
         b3_candidates: &r.ids,
         b3_policy: &r.policy,
         b3_limits: &r.limits,
@@ -1132,6 +1133,209 @@ async fn canonical_extra_member_rejected() {
             .is_err(),
         "S07b: parsed tampered bytes must be refused by verify_execution"
     );
+}
+
+/// The signed closed set is B3's parent closure, not the input selection, and
+/// the event budget applies to that closure.
+#[tokio::test]
+async fn closed_members_and_budget_cover_dependency_closure() {
+    let r = rig(3).await;
+    let leaf = [r.ids[3]];
+    let recipient = RecipientState::at_head(&r.store, r.context, r.ids[2], &r.limits)
+        .await
+        .expect("recipient one event behind");
+    let influence = test_influence(&config(), &leaf);
+    let history_file = history_path("closure-bind");
+    let mut history = RepairHistory::open(&history_file).unwrap();
+    let scratch = history_path("closure-scratch");
+    let mut chain = ExecutionChainInputs {
+        reranked_ids: &leaf,
+        b3_candidates: &leaf,
+        critical_ids: &leaf,
+        recipient: &recipient,
+        ..chain_inputs(&r, &scratch, &mut history)
+    };
+    let (env, _handoff) = bind_execution(&influence, &mut chain, &r.signer, &config())
+        .await
+        .expect("bind");
+    assert_eq!(env.body().closed_count, 4, "leaf plus three ancestors");
+    assert_eq!(
+        env.body().closed_hash,
+        list_fp(b"oc-04-closed-v1\0", &r.ids)
+    );
+    verify_execution(&env, &mut chain, &config())
+        .await
+        .expect("replay");
+
+    // One event is delivered, but four are closed over.
+    let one_event = SelectionBudget {
+        max_selected_events: 1,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let second_file = history_path("closure-budget");
+    let mut second_history = RepairHistory::open(&second_file).unwrap();
+    let mut capped = ExecutionChainInputs {
+        reranked_ids: &leaf,
+        b3_candidates: &leaf,
+        critical_ids: &leaf,
+        recipient: &recipient,
+        budget: &one_event,
+        ..chain_inputs(&r, &scratch, &mut second_history)
+    };
+    let refused = bind_execution(&influence, &mut capped, &r.signer, &config()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(contextmesh_salience::oc04_exec::HandoffError4E::Budget)
+        ),
+        "closure larger than the event budget must be refused"
+    );
+}
+
+/// Admits a critical event beside the chain and returns the widened pool.
+async fn pool_with_critical(r: &Rig) -> (EventId, Vec<EventId>) {
+    let event = r
+        .signer
+        .create_event(
+            r.context,
+            vec![r.ids[0]],
+            "context.critical",
+            json!({"note": "risk"}),
+        )
+        .unwrap();
+    r.store.admit(&event, RefMutation::None).await.unwrap();
+    let mut pool = r.ids.clone();
+    pool.push(event.event_id());
+    (event.event_id(), pool)
+}
+
+fn omitted(handoff: &Handoff) -> Vec<EventId> {
+    handoff.omissions().iter().map(|o| o.event()).collect()
+}
+
+/// A critical event outside the reranked set joins the closure, and every
+/// other unselected pool event is listed as an omission.
+#[tokio::test]
+async fn critical_pool_event_joins_closure_and_rest_is_omitted() {
+    let r = rig(3).await;
+    let (critical, pool) = pool_with_critical(&r).await;
+    let reranked = [r.ids[1]];
+    let criticals = [critical];
+    let influence = test_influence(&config(), &reranked);
+    let history_file = history_path("pool-bind");
+    let mut history = RepairHistory::open(&history_file).unwrap();
+    let scratch = history_path("pool-scratch");
+    let mut chain = ExecutionChainInputs {
+        reranked_ids: &reranked,
+        b3_candidates: &pool,
+        critical_ids: &criticals,
+        ..chain_inputs(&r, &scratch, &mut history)
+    };
+    let (env, handoff) = bind_execution(&influence, &mut chain, &r.signer, &config())
+        .await
+        .expect("bind");
+
+    assert_eq!(env.body().pre_closure_count, 1);
+    assert_eq!(env.body().closed_count, 3, "genesis, selection, critical");
+    assert!(handoff.events().contains(&critical));
+    let mut rest = vec![r.ids[2], r.ids[3]];
+    rest.sort();
+    assert_eq!(omitted(&handoff), rest);
+    verify_execution(&env, &mut chain, &config())
+        .await
+        .expect("replay");
+
+    // The critical addition still answers to the B3 closure limits.
+    let two_events = ClosureLimits {
+        max_events: 2,
+        max_exported_bytes: LIMITS.max_exported_bytes,
+    };
+    chain.b3_limits = &two_events;
+    assert!(
+        bind_execution(&influence, &mut chain, &r.signer, &config())
+            .await
+            .is_err()
+    );
+    chain.b3_limits = &r.limits;
+
+    // A reranked event outside the pool is refused.
+    let narrow = [critical];
+    chain.b3_candidates = &narrow;
+    assert!(
+        bind_execution(&influence, &mut chain, &r.signer, &config())
+            .await
+            .is_err()
+    );
+}
+
+/// A recipient can challenge an omission; the follow-up is delivered, replays,
+/// and still answers to the event budget.
+#[tokio::test]
+async fn repair_reincludes_an_omission_within_budget() {
+    let r = rig(3).await;
+    let (critical, pool) = pool_with_critical(&r).await;
+    let reranked = [r.ids[1]];
+    let criticals = [critical];
+    let wanted = r.ids[2];
+    let closed = close_selection(&r.store, r.context, &[wanted], &pool, &r.policy, &r.limits)
+        .await
+        .expect("re-inclusion closure");
+    let factory = || {
+        let closed = closed.clone();
+        move |current: &Handoff| {
+            std::future::ready(if omitted(current).contains(&wanted) {
+                TaskOutcome::NeedsSource {
+                    event: wanted,
+                    note: "needed".to_owned(),
+                    closed: closed.clone(),
+                }
+            } else {
+                TaskOutcome::Success
+            })
+        }
+    };
+    let influence = test_influence(&config(), &reranked);
+    let history_file = history_path("repair-bind");
+    let mut history = RepairHistory::open(&history_file).unwrap();
+    let scratch = history_path("repair-scratch");
+    let four_events = SelectionBudget {
+        max_selected_events: 4,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let mut chain = ExecutionChainInputs {
+        context: &r.context,
+        store: &r.store,
+        reranked_ids: &reranked,
+        b3_candidates: &pool,
+        b3_policy: &r.policy,
+        b3_limits: &r.limits,
+        budget: &four_events,
+        recipient: &r.recipient,
+        repair_bounds: &r.bounds,
+        repair_driver_factory: factory,
+        repair_history: &mut history,
+        scratch_history_path: &scratch,
+        critical_ids: &criticals,
+    };
+    let (env, handoff) = bind_execution(&influence, &mut chain, &r.signer, &config())
+        .await
+        .expect("bind converges after re-inclusion");
+    assert!(handoff.events().contains(&wanted));
+    assert_eq!(omitted(&handoff), vec![r.ids[3]]);
+    verify_execution(&env, &mut chain, &config())
+        .await
+        .expect("replay");
+
+    // Three events are closed over; the follow-up needs a fourth.
+    let three_events = SelectionBudget {
+        max_selected_events: 3,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    chain.budget = &three_events;
+    assert!(matches!(
+        bind_execution(&influence, &mut chain, &r.signer, &config()).await,
+        Err(contextmesh_salience::oc04_exec::HandoffError4E::Budget)
+    ));
 }
 
 // ---------------------------------------------------------------------------

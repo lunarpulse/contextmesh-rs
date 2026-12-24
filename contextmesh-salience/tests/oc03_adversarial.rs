@@ -27,8 +27,8 @@ fn report_json(report_id: &str, status: &str, shares: &[(&str, u128)]) -> String
         m4.join(",")
     );
     format!(
-        "{{\"adapter_tier\":\"{}\",\"config_hash\":\"ocattrcfg1_x\",\"ledger_id\":\"ocout1_a\",\"prereg_reference\":\"be20d8fc\",\"report_id\":\"{report_id}\",\"task_fingerprint\":\"t\",\"input_snapshot_fingerprint\":\"i\",\"deterministic_tier\":\"d\",\"terminal_status\":\"terminal\",\"version\":1}}",
-        tier.replace('\\', "\\\\").replace('"', "\\\"")
+        "{{\"adapter_tier\":{},\"config_hash\":\"ocattrcfg1_x\",\"ledger_id\":\"ocout1_a\",\"prereg_reference\":\"be20d8fc\",\"report_id\":\"{report_id}\",\"task_fingerprint\":\"t\",\"input_snapshot_fingerprint\":\"i\",\"deterministic_tier\":\"d\",\"terminal_status\":\"terminal\",\"version\":1}}",
+        tier
     )
 }
 
@@ -78,7 +78,7 @@ fn forged_report_rejected() {
     // is JSON-escaped inside the envelope (share_ppm\":), so the splice
     // must target the escaped spelling; as_u64 rejects negatives → Err.
     let forged = report_json("r-forge", "computed", &[("evt-a", 600_000)])
-        .replace("share_ppm\\\":600000", "share_ppm\\\":-5");
+        .replace("share_ppm\":600000", "share_ppm\":-5");
     assert!(
         ReportContribution::from_report_bytes(forged.as_bytes()).is_err(),
         "negative share rejected at parse"
@@ -255,10 +255,9 @@ fn thorn_unreachable() {
     // guarantee by constructing a zero seed and confirming it is dropped.
     let zero = PriorSeedV1::new_for_test("alpha", 0);
     assert_eq!(zero.ppb(), 0, "u128 seed: negative not expressible");
-    // The wire parser rejects negative ppb text outright (the tier is
-    // escaped inside the envelope — target the escaped spelling).
-    let negative = report_json("r-neg", "computed", &[("e", 1)])
-        .replace("share_ppm\\\":1", "share_ppm\\\":-1");
+    // The wire parser rejects negative ppb text outright .
+    let negative =
+        report_json("r-neg", "computed", &[("e", 1)]).replace("share_ppm\":1", "share_ppm\":-1");
     assert!(ReportContribution::from_report_bytes(negative.as_bytes()).is_err());
 }
 

@@ -31,7 +31,7 @@ The work runs on three tracks:
   the substrate: can we reconstruct which past events actually mattered to
   a task, and can a cross-family panel of LLMs agree on that well enough
   to form an evaluation gold standard? Pre-registered, blind, and gated.
-  The honest answer turned out to be **no** — and the negative result is
+  For the panels tested the answer was **no** — and the negative result is
   shipped with the same rigor as a positive one would have been.
 
 ## What Option C found (and why we publish it)
@@ -43,12 +43,23 @@ The work runs on three tracks:
   sessions → 3,979 candidate events, labeled blind by four annotators
   (attempt 1) and a three-engine cross-family panel spanning GLM, GPT, and
   DeepSeek (attempt 2), under a frozen codebook with uncertainty budgets
-  and laziness gates. Both independent attempts **failed the
-  pre-registered inter-annotator agreement gates** (cross-family κ
-  0.42–0.54 against a required 0.60 binary) while passing every integrity,
-  completeness, and effort gate. Conclusion, recorded fail-closed:
-  **cross-family LLM consensus does not form a gold standard at production
-  scale** — the pilot's founder-audited κ did not generalize.
+  and laziness gates. Both attempts **failed the pre-registered
+  inter-annotator agreement gates** (5-label κ ≥ 0.50 and binary
+  required-vs-rest κ ≥ 0.60) while passing their integrity, completeness and
+  effort gates:
+
+  | Attempt | Cross-family pair | 5-label κ | binary κ | Gate |
+  |---|---|---|---|---|
+  | 1 (3,979 events), primary axis | GLM–GPT | 0.419 | 0.475 | fail |
+  | 2 (3,915 events) | GLM–GPT | 0.505 | 0.536 | fail (binary) |
+  | 2 | GLM–DeepSeek | 0.565 | 0.605 | pass |
+  | 2 | GPT–DeepSeek | 0.386 | 0.390 | fail |
+
+  Attempt 2 required all three pairs to pass. Conclusion, recorded
+  fail-closed: neither tested panel reached the agreement needed to form a
+  consensus gold standard, and the pilot's founder-audited κ was not
+  reproduced at production scale. Recorded dispositions: **P3 INCONCLUSIVE**,
+  **P4 NOT-DETERMINED** (Thorn disabled), **P5-GO DEFERRED**.
 - The **Thorn** negative-knowledge suppression experiment was closed
   evidence-archived: its go-gate required human labels to demonstrate
   incremental benefit, a premise voided by the OC-04 outcome. It ships
@@ -56,7 +67,10 @@ The work runs on three tracks:
 - **OC-05**, the release and claim gate, ran its full twelve-checkpoint
   verification (freeze identity, offline reproduction, dependency-closure
   audit, privacy scan, replay determinism, claim audit against the
-  pre-registered non-claims) to **ALL PASS** on the final artifact.
+  pre-registered non-claims) to **ALL PASS** on the final artifact. That
+  certifies release and claim integrity, not the P3–P5 outcomes. Its privacy
+  scan covers two evidence files (not the five artifacts its spec lists) and
+  matches neither `Bearer` headers nor generic `key=value` credentials.
 - Privacy discipline: raw session transcripts are not committed. Derived
   labels and votes, keyed by HMAC session ID, are committed:
   - `oc04-gold/labels.jsonl`: 307 pilot gold labels with their source

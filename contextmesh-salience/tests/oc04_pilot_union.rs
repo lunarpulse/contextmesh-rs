@@ -143,7 +143,7 @@ fn generate_pilot_unions() {
         let payload_slices: Vec<&str> = payload_refs.iter().map(String::as_str).collect();
         let session_payloads = vec![SessionPayloads::from_payloads(payload_slices)];
         let report = ReportContribution::from_report_bytes(
-            br#"{"report_id":"oc04-pilot","ledger_id":"oc04-pilot","terminal_status":"terminal","adapter_tier":"{\"status\":\"computed\"}"}"#,
+            br#"{"report_id":"oc04-pilot","ledger_id":"oc04-pilot","terminal_status":"terminal","adapter_tier":{"status":"computed"}}"#,
         )
         .unwrap();
         let reports = vec![report];

@@ -210,6 +210,14 @@ passing expectations. The signed execution artifact is issued ONLY after B7
 convergence AND B8 pass; `handoff_hash` covers the final post-B7 handoff.
 A state change or mismatch returns neither deliverable handoff nor artifact.
 
+**Candidate pool and omissions (v16):** B3 closes over the reranked set
+(`reranked_ids`) with `b3_candidates` as the full candidate pool, which MUST
+contain every reranked EventId. Pool events matching the critical policy join
+the closure. After B5, every pool event outside the closure is listed on the
+handoff as an omission with reason `NotSelected`, so B7 can challenge and
+re-include it. More than `MAX_OMISSIONS` (4096) such events is a budget
+refusal. The closure including critical additions must also fit `b3_limits`.
+
 **Normative B6 warning inputs rule (deterministic, recorded):** OC-04 adds
 uncertainty markers from exactly two deterministic sources, in this order,
 each via `with_uncertainty`: (1) `prior_arm_used=true` (when the prior arm
@@ -233,14 +241,17 @@ therefore carries it (see §8), and 4E tests inject deterministic drivers.
 selection admission after rerank respects both fields; the Option B compiler
 fail-closes (refuses) on excess — OC-04 mirrors this: over-budget is a
 deterministic refusal with a recorded reason, never silent truncation. Both
-budget values are bound into the execution body.
+budget values are bound into the execution body. The budget applies to the B3
+closure, the B4 delta and the final post-B7 delta.
 
 ### 7.5 Stale/mismatch rejection
 
 Prior artifact whose `prior_id` fails re-verification against the caller's
 chain inputs (the `VerifiedPrior` token is constructed only by `verify_prior`
-Ok) cannot enter. Influence record whose entries ≠ actual union/rerank →
-Err. Signature mismatch → Err.
+Ok) cannot enter. Influence record whose entry EventIds ≠ the caller's
+union/rerank EventIds (`reranked_ids`) → Err. Entry scores, `prior_id` and
+`influence_id` are caller assertions: the chain records them and does not
+recompute them. Signature mismatch → Err.
 
 ## 8. Public API (D — finalized at 4B against live types)
 
@@ -307,7 +318,8 @@ where
 {
     pub context: &'a ContextId,
     pub store: &'a Store,                    // concrete live store type
-    pub b3_candidates: &'a [EventId],
+    pub reranked_ids: &'a [EventId],         // actual union/rerank result
+    pub b3_candidates: &'a [EventId],        // full pool, ⊇ reranked_ids
     pub b3_policy: &'a CriticalPolicy,
     pub b3_limits: &'a ClosureLimits,
     pub budget: &'a SelectionBudget,
@@ -611,3 +623,11 @@ gate; any dependency-DIRECTION change requires explicit founder approval.
   internal-invariant guard. X10 now pins boundary equality and proves the
   reachable verified-prior count is `<= 1024`; no code, constant, wire,
   ID, signature domain, or dependency changes arise from this clarification.
+- 2026-12-24: **v16 candidate pool separated from the reranked set
+  (FOUNDER-APPROVED in the code-review session; review findings F3, F4, F8,
+  record `_bmad-output/code-review-OC-AttentionLedger-result.md`):**
+  `ExecutionChainInputs` gains `reranked_ids`; `b3_candidates` is the full
+  pool; excluded pool events become omissions; `closed_count`/`closed_hash`
+  and the event budget use the closure, as §6 already states; the budget also
+  binds the post-B7 delta. No wire member, ID derivation, signature domain or
+  golden fixture changes.

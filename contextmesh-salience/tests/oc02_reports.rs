@@ -19,6 +19,7 @@ use std::cell::RefCell;
 
 use contextmesh::crypto::SigningIdentity;
 use contextmesh::model::{ContextId, EventId};
+use contextmesh::store::{ContextProvision, LocalRefName, RefExpectation, RefMutation, Store};
 
 use contextmesh_salience::attribution::AttributionConfigV1;
 use contextmesh_salience::attribution_report::{
@@ -30,10 +31,11 @@ use contextmesh_salience::judge::{
     M3DeltaKind, M3DeltaV1, OutcomeJudge,
 };
 use contextmesh_salience::outcome::{OutcomeLedgerBodyV1, SignedOutcomeLedgerV1};
+use contextmesh_salience::prior::ReportContribution;
 use contextmesh_salience::types::{
     AttemptErrorV1, AttemptStatus, AttemptV1, Blake3HashText, CostLedgerV1, CostValueV1, DeadEndV1,
-    Disposition, MechanismRecordV1, OutcomeLimits, OutcomeRecordV1, OutcomeValue, QualityV1,
-    TaskBindingV1, TerminalV1, TimestampText, UnterminatedReason,
+    Disposition, InputRefSnapshotV1, MechanismRecordV1, OutcomeLimits, OutcomeRecordV1,
+    OutcomeValue, QualityV1, TaskBindingV1, TerminalV1, TimestampText, UnterminatedReason,
 };
 use serde_json::{Value, json};
 
@@ -764,4 +766,266 @@ async fn report_verify_reuses_ledger_verify() {
         Err(OutcomeError::IdMismatch) => {}
         other => panic!("foreign ledger must fail verification before report work, got {other:?}"),
     }
+}
+
+/// The bytes OC-02 emits are exactly what the OC-03 contribution parser reads.
+#[tokio::test]
+async fn computed_report_feeds_prior_contribution() {
+    let (dag, ledger) = terminal_fixture().await;
+    let events = source(&dag);
+    let judge = RecordingJudge::new();
+    let report = compute_attribution(&ledger, &events, &config(), Some(&judge))
+        .await
+        .expect("report computes");
+    let bytes = report_bytes(&report);
+
+    let contribution = ReportContribution::from_report_bytes(&bytes).expect("real report parses");
+
+    let adapter = member(&bytes, "adapter_tier");
+    let expected: Vec<(String, u128)> = adapter["m4"]
+        .as_array()
+        .expect("m4 array")
+        .iter()
+        .map(|share| {
+            (
+                share["event"].as_str().expect("event").to_owned(),
+                u128::from(share["share_ppm"].as_u64().expect("ppm")),
+            )
+        })
+        .collect();
+    assert!(!expected.is_empty(), "fixture must attribute something");
+    assert_eq!(contribution.section_status(), "computed");
+    assert_eq!(contribution.terminal_status(), "terminal");
+    assert_eq!(contribution.m4_shares(), expected);
+}
+
+/// Ledger whose ten evidence events exceed the eight-call M3 cap.
+async fn wide_fixture() -> (ContextId, SignedOutcomeLedgerV1, EventSource<'static>) {
+    let path = std::env::temp_dir().join(format!("oc02-wide-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Store::open(&path).await.expect("store opens");
+    let author = identity([0x57; 32]);
+    let context = ContextId::from_bytes([0x58; 32]);
+    let genesis = author
+        .create_event(context, vec![], "context.genesis", json!({"n": 0}))
+        .expect("genesis");
+    store
+        .provision_context(ContextProvision {
+            context,
+            expected_genesis: genesis.event_id(),
+            authorized_authors: vec![author.author()],
+        })
+        .await
+        .expect("provision");
+    let name: LocalRefName = "main".parse().expect("ref name");
+    let mut head = genesis.event_id();
+    let mut ids = Vec::new();
+    for n in 0..11_u8 {
+        let event = if n == 0 {
+            genesis.clone()
+        } else {
+            author
+                .create_event(context, vec![head], "agent.request", json!({"n": n}))
+                .expect("event")
+        };
+        let expected = if n == 0 {
+            RefExpectation::Absent
+        } else {
+            RefExpectation::Head(head)
+        };
+        store
+            .admit(
+                &event,
+                RefMutation::CompareAndSwap {
+                    context,
+                    name: name.clone(),
+                    expected,
+                    new_head: event.event_id(),
+                },
+            )
+            .await
+            .expect("admit");
+        head = event.event_id();
+        if n > 0 {
+            ids.push(head);
+        }
+    }
+    let mut evidence = ids.clone();
+    evidence.sort_by_key(ToString::to_string);
+    let refs = InputRefSnapshotV1::capture(&store, context, limits())
+        .await
+        .expect("snapshot");
+    let body = OutcomeLedgerBodyV1::new(
+        context,
+        refs,
+        TaskBindingV1::new(hash_text_of(b"oc02-wide-task"), None, None, &limits()).unwrap(),
+        TerminalV1::Event { event: head },
+        OutcomeRecordV1::new(
+            OutcomeValue::Succeeded,
+            evidence,
+            mechanism_named("caller.example"),
+            &limits(),
+        )
+        .unwrap(),
+        QualityV1::new(
+            QualityV1::Unavailable {
+                reason: "no recorded rubric".to_owned(),
+                provenance: mechanism_named("caller.example"),
+            },
+            &limits(),
+        )
+        .unwrap(),
+        cost_ledger_unavailable(),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        TimestampText::parse("2026-08-21T00:00:00Z").unwrap(),
+        author.author(),
+        limits(),
+    )
+    .unwrap();
+    let ledger = SignedOutcomeLedgerV1::issue(&author, &store, body, limits())
+        .await
+        .expect("wide ledger issues");
+    let entries: &'static Vec<(String, String)> = Box::leak(Box::new(
+        ids.iter()
+            .map(|id| (id.to_string(), "9.5M total budget approved".to_owned()))
+            .collect(),
+    ));
+    let events = EventSource::from_pairs(context, entries).expect("event source");
+    (context, ledger, events)
+}
+
+/// A report cut short by the M3 call cap verifies against its transcript.
+#[tokio::test]
+async fn call_cap_report_verifies() {
+    let (_context, ledger, events) = wide_fixture().await;
+    let judge = RecordingJudge::new();
+    let report = compute_attribution(&ledger, &events, &config(), Some(&judge))
+        .await
+        .expect("report computes");
+    let bytes = report_bytes(&report);
+    let adapter = member(&bytes, "adapter_tier");
+    assert_eq!(adapter["status"], json!("unavailable"));
+    assert!(
+        adapter["uncertainty_markers"]
+            .as_array()
+            .expect("markers")
+            .contains(&json!("m3_call_cap")),
+        "fixture must hit the M3 cap: {adapter}"
+    );
+
+    let transcript = judge.transcript();
+    verify_report(&bytes, &ledger, &events, &config(), &transcript)
+        .await
+        .expect("call-cap report verifies");
+
+    // Dropping one recorded answer no longer reproduces the report.
+    verify_report(&bytes, &ledger, &events, &config(), &transcript[1..])
+        .await
+        .expect_err("shortened transcript must not verify");
+}
+
+/// Answers the first `ablations` ablations and refuses the rest; coalitions
+/// are answered or refused as a block. Only given answers are recorded.
+struct PartialJudge {
+    identity: MechanismRecordV1,
+    ablations: usize,
+    answers_coalitions: bool,
+    transcript: RefCell<Vec<M3DeltaV1>>,
+}
+
+impl PartialJudge {
+    fn record(&self, event: EventId) {
+        self.transcript
+            .borrow_mut()
+            .push(m3_record(&event, M3DeltaKind::Changed, &self.identity));
+    }
+}
+
+impl OutcomeJudge for PartialJudge {
+    fn identity(&self) -> MechanismRecordV1 {
+        self.identity.clone()
+    }
+
+    fn ablate(&self, req: AblationRequestV1<'_>) -> Result<AblationDeltaV1, JudgeUnavailable> {
+        if self.transcript.borrow().len() >= self.ablations {
+            return Err(JudgeUnavailable);
+        }
+        self.record(req.event());
+        Ok(AblationDeltaV1::Changed)
+    }
+
+    fn coalition(
+        &self,
+        req: CoalitionRequestV1<'_>,
+    ) -> Result<CoalitionOutcomeV1, JudgeUnavailable> {
+        if !self.answers_coalitions {
+            return Err(JudgeUnavailable);
+        }
+        self.record(req.target());
+        Ok(CoalitionOutcomeV1::Contributing)
+    }
+}
+
+/// Reports whose judge refused calls verify against the answers it did give,
+/// including answers given after an M3 refusal and no answers at all.
+#[tokio::test]
+async fn judge_failure_report_verifies() {
+    let (dag, ledger) = terminal_fixture().await;
+    let events = source(&dag);
+    for (ablations, answers_coalitions) in [(2, true), (2, false), (0, false)] {
+        let judge = PartialJudge {
+            identity: mechanism_named("judge.example"),
+            ablations,
+            answers_coalitions,
+            transcript: RefCell::new(Vec::new()),
+        };
+        let report = compute_attribution(&ledger, &events, &config(), Some(&judge))
+            .await
+            .expect("report computes");
+        let bytes = report_bytes(&report);
+        assert_eq!(
+            member(&bytes, "adapter_tier")["status"],
+            json!("unavailable")
+        );
+
+        let transcript = judge.transcript.into_inner();
+        verify_report(&bytes, &ledger, &events, &config(), &transcript)
+            .await
+            .unwrap_or_else(|error| panic!("case ({ablations}, {answers_coalitions}): {error:?}"));
+    }
+}
+
+/// A report claiming refusals cannot verify against a recording that holds
+/// those answers.
+#[tokio::test]
+async fn refusals_contradicted_by_transcript_rejected() {
+    let (dag, ledger) = terminal_fixture().await;
+    let events = source(&dag);
+    let judge = |ablations| PartialJudge {
+        identity: mechanism_named("judge.example"),
+        ablations,
+        answers_coalitions: true,
+        transcript: RefCell::new(Vec::new()),
+    };
+    let answering = judge(usize::MAX);
+    compute_attribution(&ledger, &events, &config(), Some(&answering))
+        .await
+        .expect("report computes");
+    let refusing = judge(0);
+    let refused = compute_attribution(&ledger, &events, &config(), Some(&refusing))
+        .await
+        .expect("report computes");
+
+    verify_report(
+        &report_bytes(&refused),
+        &ledger,
+        &events,
+        &config(),
+        &answering.transcript.into_inner(),
+    )
+    .await
+    .expect_err("unconsumed answers must not verify");
 }
