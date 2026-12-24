@@ -367,7 +367,7 @@ Level medium, one independent reviewer (openai-codex/gpt-6.1-sol). Two findings 
 
 **Code review complete.** 1 `decision-needed`, 5 `patch`, 0 `defer`, 0 rejected.
 
-- [ ] [Review][Decision] Post-repair selection is checked less strictly than the initial one [medium, `contextmesh-salience/src/oc04_exec.rs:704`] — the initial check counts the whole B3 closure; after a repair only the delta is checked, so `selected_known` is not counted and `b3_limits` is not reapplied to the driver-supplied closure. Matches the v16 spec text ("final post-B7 delta"). Options: 1) count `events() + selected_known()` against `max_selected_events`; 2) keep and document. Recommended: 1 — same meaning before and after repair.
+- [x] [Review][Decision] Post-repair selection is checked less strictly than the initial one [medium, `contextmesh-salience/src/oc04_exec.rs:704`] — the initial check counts the whole B3 closure; after a repair only the delta is checked, so `selected_known` is not counted and `b3_limits` is not reapplied to the driver-supplied closure. Matches the v16 spec text ("final post-B7 delta"). Options: 1) count `events() + selected_known()` against `max_selected_events`; 2) keep and document. Recommended: 1 — same meaning before and after repair.
 - [ ] [Review][Patch] No test rejects an influence that differs from `reranked_ids` while both stay inside the pool [`contextmesh-salience/tests/oc04_adversarial.rs`]
 - [ ] [Review][Patch] No test for the post-repair byte budget [`contextmesh-salience/tests/oc04_exec.rs:1274`]
 - [ ] [Review][Patch] The B3-limit refusal asserts `is_err()`, not `Malformed`, and only for bind [`contextmesh-salience/tests/oc04_exec.rs:1219`]
@@ -381,3 +381,5 @@ Merge notes:
 - `git merge --ff-only` is possible.
 - Plain `cargo test --workspace --locked` fails on this head through the commit-pinned planned-surface test; `OC01_INNER_CURRENT_GATE=1` skips it. After the merge `main` has the same behavior.
 - The F27 line stays in history. The exact HMAC key value was not compared (no local key file).
+
+Post-repair budget (option 1, fixed 2026-12-24): `max_selected_events` now counts `references() + selected_known()` in bind and replay; spec-oc-04 v17. `repaired_selection_budget_counts_recipient_known_events` failed before and passes. fmt, build, clippy `-D warnings` and `cargo test --workspace --locked` (525 passed, 0 failed, 9 ignored, `OC01_INNER_CURRENT_GATE=1`) pass. One independent medium review: no findings. `b3_limits` is still not reapplied to the driver-supplied closure.

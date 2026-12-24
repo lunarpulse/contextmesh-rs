@@ -1338,6 +1338,78 @@ async fn repair_reincludes_an_omission_within_budget() {
     ));
 }
 
+/// After a repair the event budget still counts the whole selection, including
+/// events the recipient already holds, as the pre-repair check does.
+#[tokio::test]
+async fn repaired_selection_budget_counts_recipient_known_events() {
+    let r = rig(3).await;
+    let (critical, pool) = pool_with_critical(&r).await;
+    let recipient = RecipientState::at_head(&r.store, r.context, r.ids[2], &r.limits)
+        .await
+        .expect("recipient holds genesis and two children");
+    let reranked = [r.ids[0]];
+    let criticals = [critical];
+    let wanted = r.ids[3];
+    let closed = close_selection(&r.store, r.context, &[wanted], &pool, &r.policy, &r.limits)
+        .await
+        .expect("re-inclusion closure");
+    let factory = || {
+        let closed = closed.clone();
+        move |current: &Handoff| {
+            std::future::ready(if omitted(current).contains(&wanted) {
+                TaskOutcome::NeedsSource {
+                    event: wanted,
+                    note: "needed".to_owned(),
+                    closed: closed.clone(),
+                }
+            } else {
+                TaskOutcome::Success
+            })
+        }
+    };
+    let influence = test_influence(&config(), &reranked);
+    let history_file = history_path("known-bind");
+    let mut history = RepairHistory::open(&history_file).unwrap();
+    let scratch = history_path("known-scratch");
+    let five_events = SelectionBudget {
+        max_selected_events: 5,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let mut chain = ExecutionChainInputs {
+        context: &r.context,
+        store: &r.store,
+        reranked_ids: &reranked,
+        b3_candidates: &pool,
+        b3_policy: &r.policy,
+        b3_limits: &r.limits,
+        budget: &five_events,
+        recipient: &recipient,
+        repair_bounds: &r.bounds,
+        repair_driver_factory: factory,
+        repair_history: &mut history,
+        scratch_history_path: &scratch,
+        critical_ids: &criticals,
+    };
+    let (env, handoff) = bind_execution(&influence, &mut chain, &r.signer, &config())
+        .await
+        .expect("five selected events fit");
+    assert_eq!(handoff.events().len(), 2, "only the unknown events ship");
+    verify_execution(&env, &mut chain, &config())
+        .await
+        .expect("replay");
+
+    // Two events ship, but the repaired selection holds five.
+    let four_events = SelectionBudget {
+        max_selected_events: 4,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    chain.budget = &four_events;
+    assert!(matches!(
+        bind_execution(&influence, &mut chain, &r.signer, &config()).await,
+        Err(contextmesh_salience::oc04_exec::HandoffError4E::Budget)
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Shared test constants/helpers
 // ---------------------------------------------------------------------------

@@ -319,6 +319,21 @@ fn check_budget(
     Ok(())
 }
 
+/// A repair follow-up may re-include omissions, so the budget binds again:
+/// events over the repaired selection (delta plus recipient-known, as the
+/// pre-repair closure is counted), bytes over what is exported.
+fn check_repaired_budget(
+    handoff: &Handoff,
+    budget: &SelectionBudget,
+) -> Result<(), HandoffError4E> {
+    let delta = handoff.delta();
+    check_budget(
+        delta.references().len() + delta.selected_known().len(),
+        delta.total_bytes(),
+        budget,
+    )
+}
+
 /// B3→B5 outcome shared by bind and verify.
 struct Delivery {
     closed_ids: Vec<EventId>,
@@ -700,13 +715,7 @@ where
     if !prefix.converged {
         return Err(HandoffError4E::Malformed);
     }
-    // A repair follow-up may re-include omissions; the budget still binds.
-    let delivered = prefix.final_handoff.delta();
-    check_budget(
-        delivered.events().len(),
-        delivered.total_bytes(),
-        chain.budget,
-    )?;
+    check_repaired_budget(&prefix.final_handoff, chain.budget)?;
 
     // B8: simulate over the critical projection with required passing
     // expectations (§7.3).
@@ -770,13 +779,7 @@ where
     if !prefix.converged {
         return Err(HandoffError4E::Malformed);
     }
-    // A repair follow-up may re-include omissions; the budget still binds.
-    let delivered = prefix.final_handoff.delta();
-    check_budget(
-        delivered.events().len(),
-        delivered.total_bytes(),
-        chain.budget,
-    )?;
+    check_repaired_budget(&prefix.final_handoff, chain.budget)?;
     let result = simulate(&prefix.final_handoff, chain.critical_ids);
     if !result.completed || !result.hidden.is_empty() {
         return Err(HandoffError4E::Malformed);

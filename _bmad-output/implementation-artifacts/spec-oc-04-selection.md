@@ -242,7 +242,9 @@ selection admission after rerank respects both fields; the Option B compiler
 fail-closes (refuses) on excess — OC-04 mirrors this: over-budget is a
 deterministic refusal with a recorded reason, never silent truncation. Both
 budget values are bound into the execution body. The budget applies to the B3
-closure, the B4 delta and the final post-B7 delta.
+closure, the B4 delta and the post-B7 handoff. After B7 the event count covers
+the repaired selection (delta plus recipient-known events) and the byte count
+covers the exported delta.
 
 ### 7.5 Stale/mismatch rejection
 
@@ -631,3 +633,8 @@ gate; any dependency-DIRECTION change requires explicit founder approval.
   and the event budget use the closure, as §6 already states; the budget also
   binds the post-B7 delta. No wire member, ID derivation, signature domain or
   golden fixture changes.
+- 2026-12-24: **v17 post-repair event budget (FOUNDER-APPROVED in the
+  code-review session, re-review option 1):** `max_selected_events` counts the
+  repaired selection, including events the recipient already holds, so it
+  means the same before and after B7. No wire member, ID derivation,
+  signature domain or golden fixture changes.
