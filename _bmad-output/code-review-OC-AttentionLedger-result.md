@@ -358,3 +358,26 @@ After the last edit, with `OC01_INNER_CURRENT_GATE=1` and `CARGO_TARGET_DIR="$PW
 
 Level medium, one independent reviewer (openai-codex/gpt-6.1-sol). Two findings (R1, R2), both confirmed and fixed; none rejected. No second review ran after those two fixes.
 
+## Re-review (2026-12-24)
+
+- Base f338536d089a098703df9c7930d75c113bae1ab9 (equals `main` and `origin/main`), reviewed head b3c069eedcdf635a420c3121897255741356019a.
+- Level high. Six lenses on the delta since 5d4910e66b78074611cf8ebe7312b33c536aa597 and its callers; one gap sweep on the whole `main...HEAD` diff. Files unchanged since 5d4910e rest on the first review. Reviewer model: openai-codex/gpt-6.1-sol.
+- No code edits, builds or tests in this review. No failed layers.
+- **Verdict: no merge blocker.** F1-F7 and the closure-limit fix raised no finding.
+
+**Code review complete.** 1 `decision-needed`, 5 `patch`, 0 `defer`, 0 rejected.
+
+- [ ] [Review][Decision] Post-repair selection is checked less strictly than the initial one [medium, `contextmesh-salience/src/oc04_exec.rs:704`] — the initial check counts the whole B3 closure; after a repair only the delta is checked, so `selected_known` is not counted and `b3_limits` is not reapplied to the driver-supplied closure. Matches the v16 spec text ("final post-B7 delta"). Options: 1) count `events() + selected_known()` against `max_selected_events`; 2) keep and document. Recommended: 1 — same meaning before and after repair.
+- [ ] [Review][Patch] No test rejects an influence that differs from `reranked_ids` while both stay inside the pool [`contextmesh-salience/tests/oc04_adversarial.rs`]
+- [ ] [Review][Patch] No test for the post-repair byte budget [`contextmesh-salience/tests/oc04_exec.rs:1274`]
+- [ ] [Review][Patch] The B3-limit refusal asserts `is_err()`, not `Malformed`, and only for bind [`contextmesh-salience/tests/oc04_exec.rs:1219`]
+- [ ] [Review][Patch] No replay test where M3 completes and M4 refuses [`contextmesh-salience/tests/oc02_reports.rs`]
+- [ ] [Review][Patch] HMAC key file is written with default permissions before `chmod` [`oc04-gold/run_sample.py:19-21`]
+
+Still open from the first review, non-blocking: F10 (partly), F11, F14-F23, F28-F45, deferred F46-F48.
+
+Merge notes:
+
+- `git merge --ff-only` is possible.
+- Plain `cargo test --workspace --locked` fails on this head through the commit-pinned planned-surface test; `OC01_INNER_CURRENT_GATE=1` skips it. After the merge `main` has the same behavior.
+- The F27 line stays in history. The exact HMAC key value was not compared (no local key file).
