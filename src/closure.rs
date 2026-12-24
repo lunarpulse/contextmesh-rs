@@ -380,9 +380,14 @@ pub async fn close_selection(
     }
 
     let mut closed_ids = report.closed;
+    // `report.closed` is sorted; appended additions only extend an
+    // unsorted suffix. Candidates are deduplicated, so a candidate can
+    // only already be closed via this sorted walk prefix, never via an
+    // earlier addition — search the prefix alone.
+    let walk_len = closed_ids.len();
     let mut added_critical = Vec::new();
     for id in &candidate_ids {
-        if closed_ids.binary_search(id).is_ok() {
+        if closed_ids[..walk_len].binary_search(id).is_ok() {
             continue;
         }
         let event = match store.event(*id).await? {
@@ -393,6 +398,12 @@ pub async fn close_selection(
             return Err(ClosureError::WrongContext { event: *id });
         }
         if policy.is_critical(event.body().kind()) {
+            // Check only after load, context, and criticality are settled,
+            // so UnverifiableSource/WrongContext keep precedence and
+            // non-critical candidates never trip the limit.
+            if closed_ids.len() >= limits.max_events {
+                return Err(ClosureError::LimitExceeded);
+            }
             closed_ids.push(*id);
             added_critical.push(*id);
         }
@@ -414,6 +425,9 @@ pub async fn close_selection(
         total_bytes = total_bytes
             .checked_add(source.payload_bytes())
             .ok_or(ClosureError::LimitExceeded)?;
+        if total_bytes > limits.max_exported_bytes {
+            return Err(ClosureError::LimitExceeded);
+        }
         references.push(SourceReference::from_source(&source));
     }
 

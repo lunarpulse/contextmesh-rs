@@ -329,6 +329,110 @@ async fn critical_event_in_closure_not_double_counted() {
 }
 
 #[tokio::test]
+async fn critical_additions_before_closure_do_not_hide_in_closure_candidate() {
+    // EventId ordering is by encoded string, so bracket the genesis id
+    // between fixed anchors: then both a larger child and smaller
+    // additions are findable by a short deterministic nonce search.
+    let low = EventId::from_bytes([0; 32]);
+    let high = EventId::from_bytes([0xFF; 32]);
+    let author = identity(7);
+    let ctx = context(8);
+    let mut genesis = None;
+    for nonce in 0..10_000u32 {
+        let candidate = author
+            .create_event(ctx, vec![], "context.genesis", json!({"nonce": nonce}))
+            .unwrap();
+        if low < candidate.event_id() && candidate.event_id() < high {
+            genesis = Some(candidate);
+            break;
+        }
+    }
+    let genesis = genesis.expect("genesis id in the searchable band");
+    let genesis_id = genesis.event_id();
+
+    let mut selected = None;
+    for nonce in 0..10_000u32 {
+        let candidate = author
+            .create_event(
+                ctx,
+                vec![genesis_id],
+                "context.critical",
+                json!({"nonce": nonce, "role": "selected"}),
+            )
+            .unwrap();
+        if candidate.event_id() > genesis_id {
+            selected = Some(candidate);
+            break;
+        }
+    }
+    let selected = selected.expect("critical child id above genesis");
+    let selected_id = selected.event_id();
+
+    let mut additions: Vec<contextmesh::model::SignedEventV1> = Vec::new();
+    for nonce in 0..10_000u32 {
+        if additions.len() == 2 {
+            break;
+        }
+        let candidate = author
+            .create_event(
+                ctx,
+                vec![genesis_id],
+                "context.critical",
+                json!({"nonce": nonce, "role": "addition"}),
+            )
+            .unwrap();
+        if candidate.event_id() < genesis_id
+            && !additions
+                .iter()
+                .any(|e| e.event_id() == candidate.event_id())
+        {
+            additions.push(candidate);
+        }
+    }
+    assert_eq!(additions.len(), 2, "two additions below the closure ids");
+    additions.sort_by_key(|event| event.event_id());
+    let addition_ids: Vec<EventId> = additions.iter().map(|e| e.event_id()).collect();
+    assert!(
+        addition_ids[0] < addition_ids[1]
+            && addition_ids[1] < genesis_id
+            && genesis_id < selected_id,
+        "additions must precede both closure ids, with the in-closure candidate last"
+    );
+
+    let db = path("ob03-closure-order");
+    let store = Store::open(&db).await.unwrap();
+    provision(&store, &genesis, vec![author.author()]).await;
+    for event in std::iter::once(&genesis)
+        .chain(std::iter::once(&selected))
+        .chain(additions.iter())
+    {
+        store.admit(event, RefMutation::None).await.unwrap();
+    }
+
+    // Unique closure: {genesis, selected} plus the two additions; the
+    // selected candidate is already in the parent closure.
+    let limits = ClosureLimits {
+        max_events: 4,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[selected_id],
+        &[selected_id, addition_ids[1], addition_ids[0]],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap();
+    let mut actual: Vec<EventId> = closed.references().iter().map(|r| r.event()).collect();
+    let mut expected = vec![genesis_id, selected_id, addition_ids[0], addition_ids[1]];
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(closed.added_critical(), addition_ids.as_slice());
+}
+#[tokio::test]
 async fn empty_selection_closes_to_empty() {
     let (store, _author, ctx, _ids) = chain_store(1).await;
     let closed = close_selection(&store, ctx, &[], &[], &critical_policy(), &LIMITS)
@@ -421,6 +525,135 @@ async fn closure_respects_byte_limit() {
         .await
         .unwrap_err();
     assert_eq!(err, ClosureError::LimitExceeded);
+}
+
+#[tokio::test]
+async fn critical_addition_at_event_limit_succeeds() {
+    let (store, _author, ctx, _genesis, child, critical) = critical_store().await;
+    // Parent closure of `child` is {genesis, child}; the critical candidate
+    // makes the final closure 3 events, exactly the limit.
+    let limits = ClosureLimits {
+        max_events: 3,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.references().len(), 3);
+    assert_eq!(closed.added_critical(), &[critical]);
+}
+
+#[tokio::test]
+async fn critical_addition_over_event_limit_fails() {
+    let (store, _author, ctx, _genesis, child, critical) = critical_store().await;
+    // Final closure would be 3 events; one below that must fail, not
+    // return an over-limit closure.
+    let limits = ClosureLimits {
+        max_events: 2,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let err = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, ClosureError::LimitExceeded);
+}
+
+#[tokio::test]
+async fn critical_addition_at_byte_limit_succeeds() {
+    let (store, _author, ctx, _genesis, child, critical) = critical_store().await;
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &LIMITS,
+    )
+    .await
+    .unwrap();
+    let limits = ClosureLimits {
+        max_events: 100_000,
+        max_exported_bytes: closed.total_bytes(),
+    };
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.references().len(), 3);
+    assert_eq!(closed.total_bytes(), limits.max_exported_bytes);
+}
+
+#[tokio::test]
+async fn critical_addition_over_byte_limit_fails() {
+    let (store, _author, ctx, _genesis, child, critical) = critical_store().await;
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &LIMITS,
+    )
+    .await
+    .unwrap();
+    let limits = ClosureLimits {
+        max_events: 100_000,
+        max_exported_bytes: closed.total_bytes() - 1,
+    };
+    let err = close_selection(
+        &store,
+        ctx,
+        &[child],
+        &[critical],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, ClosureError::LimitExceeded);
+}
+
+#[tokio::test]
+async fn non_critical_candidate_at_event_limit_succeeds() {
+    let (store, _author, ctx, genesis, child, _critical) = critical_store().await;
+    // Parent closure of `genesis` is 1 event, exactly the limit; the
+    // non-critical `child` candidate must not trip the limit.
+    let limits = ClosureLimits {
+        max_events: 1,
+        max_exported_bytes: 64 * 1024 * 1024,
+    };
+    let closed = close_selection(
+        &store,
+        ctx,
+        &[genesis],
+        &[child],
+        &critical_policy(),
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.references().len(), 1);
+    assert!(closed.added_critical().is_empty());
 }
 
 #[tokio::test]

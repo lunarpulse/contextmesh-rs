@@ -359,13 +359,6 @@ where
         .iter()
         .map(|reference| reference.event())
         .collect();
-    // `close_selection` bounds the parent walk only; critical additions must
-    // answer to the same B3 limits.
-    if closed_ids.len() > chain.b3_limits.max_events
-        || closed.total_bytes() > chain.b3_limits.max_exported_bytes
-    {
-        return Err(HandoffError4E::Malformed);
-    }
     check_budget(closed_ids.len(), closed.total_bytes(), chain.budget)?;
 
     // B4: delta over the closure.
